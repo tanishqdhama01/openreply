@@ -47,6 +47,8 @@ interface LoadedCampaign {
   requireFollow: boolean;
   followPromptMessage: string | null;
   followPromptButtonLabel: string | null;
+  requireEmail?: boolean;
+  emailPromptMessage?: string | null;
   followUpEnabled: boolean;
   followUpMessage: string | null;
   followUpDelayMinutes: number | null;
@@ -181,6 +183,8 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   const [followPromptMessage, setFollowPromptMessage] = useState("");
   const [followPromptButtonLabel, setFollowPromptButtonLabel] =
     useState("i'm following");
+  const [requireEmail, setRequireEmail] = useState(false);
+  const [emailPromptMessage, setEmailPromptMessage] = useState("");
   const [followUpEnabled, setFollowUpEnabled] = useState(false);
   const [followUpMessage, setFollowUpMessage] = useState("");
   const [followUpDelayMinutes, setFollowUpDelayMinutes] = useState(0);
@@ -290,6 +294,8 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setFollowPromptButtonLabel(
           c.followPromptButtonLabel ?? "i'm following"
         );
+        setRequireEmail(c.requireEmail ?? false);
+        setEmailPromptMessage(c.emailPromptMessage ?? "");
         setFollowUpEnabled(c.followUpEnabled ?? false);
         setFollowUpMessage(c.followUpMessage ?? "");
         setFollowUpDelayMinutes(c.followUpDelayMinutes ?? 0);
@@ -430,6 +436,8 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
       followPromptButtonLabel: requireFollow
         ? followPromptButtonLabel.trim() || "i'm following"
         : "",
+      requireEmail,
+      emailPromptMessage: requireEmail ? emailPromptMessage.trim() : "",
       followUpEnabled,
       followUpMessage: followUpEnabled ? followUpMessage.trim() : "",
       followUpDelayMinutes: followUpEnabled ? followUpDelayMinutes : 0,
@@ -873,6 +881,49 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
                 <p className="text-xs text-muted">
                   {t("We send the link only after they tap the button and Instagram confirms the follow. If it can't be verified, we send it anyway.")}
                 </p>
+              </div>
+            )}
+          </div>
+          <div className="mt-3 rounded-lg border border-border p-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-foreground">
+                ask for email before sending link
+              </span>
+              <Toggle
+                on={requireEmail}
+                onToggle={() => {
+                  const next = !requireEmail;
+                  setRequireEmail(next);
+                  if (next && !openingDmEnabled) {
+                    setOpeningDmEnabled(true);
+                    if (!openingDmButtonLabel.trim()) {
+                      setOpeningDmButtonLabel("Yeah, send me the link");
+                    }
+                  }
+                }}
+              />
+            </div>
+            {requireEmail && (
+              <div className="mt-3 space-y-2">
+                <textarea
+                  value={emailPromptMessage}
+                  onChange={(e) => setEmailPromptMessage(e.target.value)}
+                  placeholder="Hey, it's on the way! Just enter your email address below and I'll send it right over 👇"
+                  rows={3}
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
+                  maxLength={1000}
+                />
+                <div className="flex items-center justify-between gap-2 text-xs text-muted">
+                  <span>
+                    Saves valid emails to Postgres and sends your link DM right after they reply.
+                  </span>
+                  <a
+                    href="/api/leads/export"
+                    className="shrink-0 font-medium text-accent hover:underline"
+                  >
+                    Download emails CSV
+                  </a>
+                </div>
               </div>
             )}
           </div>

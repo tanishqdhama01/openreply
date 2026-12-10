@@ -62,6 +62,12 @@ import {
 } from "@/lib/tracking/message";
 import { TRACKED_LINK_ORDER } from "@/lib/tracking/link-order";
 import { hashRecipientId } from "@/lib/tracking/server";
+import {
+  DEFAULT_EMAIL_PROMPT,
+  EMAIL_GATE_TTL_SEC,
+  emailGateKey,
+  extractEmail,
+} from "@/lib/utils/email-capture";
 
 import { ZernioApiError } from "@/lib/zernio/client";
 
@@ -1259,6 +1265,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     }
   }
 
+  if (fallback && automation.requireEmail) {
+    // Do not bypass email capture on a 5-minute read fallback without a tap.
+    return;
+  }
+
   const usage = await reserveWorkspaceDMSend(automation.workspaceId);
   if (!usage.allowed) {
     await prisma.dmLog.upsert({
@@ -1285,6 +1296,40 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   }
 
   try {
+    if (automation.requireEmail) {
+      await getRedisConnection().set(
+        emailGateKey(automation.instagramAccount.instagramId, userId),
+        JSON.stringify({
+          automationId: automation.id,
+          accountConnectionId: automation.instagramAccountId,
+          attempts: 0,
+        }),
+        "EX",
+        EMAIL_GATE_TTL_SEC,
+      );
+      const promptText = renderMessageWithoutLink({
+        message: automation.emailPromptMessage || DEFAULT_EMAIL_PROMPT,
+        commenterName,
+      });
+      const promptDelivered = await sendPostbackOnce({
+        operationId,
+        send: () =>
+          sendDirectMessage({
+            context: accessToken,
+            instagramAccountId: automation.instagramAccount.instagramId,
+            userId,
+            message: promptText,
+          }),
+      });
+      if (!promptDelivered) {
+        await releaseWorkspaceDMReservation(
+          automation.workspaceId,
+          usage.periodStart,
+        );
+      }
+      return;
+    }
+
     const delivered = await sendPostbackOnce({
       operationId,
       send: () =>
@@ -1455,7 +1500,223 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
  * comments) and delivers the reveal directly, honouring the follow gate.
  * Dedup is per inbound message id, so each message triggers at most one reply.
  */
+async function handleEmailGateReply(
+  job: Job<ProcessMessageJob>
+): Promise<boolean> {
+  const { instagramAccountId, messageId, messageText, senderId } = job.data;
+  const redis = getRedisConnection();
+  const gateKey = emailGateKey(instagramAccountId, senderId);
+  const rawGate = await redis.get(gateKey);
+  if (!rawGate) return false;
+
+  let gate: { automationId?: string; attempts?: number };
+  try {
+    gate = JSON.parse(rawGate) as { automationId?: string; attempts?: number };
+  } catch {
+    await redis.del(gateKey);
+    return false;
+  }
+  if (!gate.automationId) {
+    await redis.del(gateKey);
+    return false;
+  }
+
+  const automation = await prisma.automation.findFirst({
+    where: {
+      id: gate.automationId,
+      isActive: true,
+      ...connectionScope(job.data),
+      instagramAccount: { instagramId: instagramAccountId },
+    },
+    include: {
+      instagramAccount: true,
+      workspace: true,
+      trackedLinks: {
+        select: { slug: true, label: true, destinationUrl: true },
+        orderBy: TRACKED_LINK_ORDER,
+      },
+    },
+  });
+
+  if (!automation || !hasInstagramCredentials(automation.instagramAccount)) {
+    await redis.del(gateKey);
+    return false;
+  }
+
+  let accessToken: InstagramContext;
+  try {
+    accessToken = await createInstagramContext(
+      automation.instagramAccount,
+      `${job.id}:${automation.id}`
+    );
+  } catch {
+    return true;
+  }
+
+  const commenterName = await resolveRecipientName({
+    context: accessToken,
+    workspaceId: automation.workspaceId,
+    recipientId: senderId,
+  });
+
+  const email = extractEmail(messageText);
+  if (!email) {
+    const attempts = gate.attempts ?? 0;
+    if (attempts < 2) {
+      await redis.set(
+        gateKey,
+        JSON.stringify({ ...gate, attempts: attempts + 1 }),
+        "EX",
+        EMAIL_GATE_TTL_SEC
+      );
+      await sendDirectMessage({
+        context: accessToken,
+        instagramAccountId: automation.instagramAccount.instagramId,
+        userId: senderId,
+        message:
+          "That doesn't look like an email address — reply with your email (e.g. you@gmail.com) and I'll send your links right over!",
+      });
+    } else {
+      await redis.del(gateKey);
+    }
+    return true;
+  }
+
+  await prisma.capturedEmail.upsert({
+    where: {
+      workspaceId_email: {
+        workspaceId: automation.workspaceId,
+        email,
+      },
+    },
+    create: {
+      workspaceId: automation.workspaceId,
+      automationId: automation.id,
+      instagramAccountId: automation.instagramAccountId,
+      senderId,
+      senderName: commenterName,
+      email,
+    },
+    update: {
+      automationId: automation.id,
+      senderId,
+      senderName: commenterName,
+    },
+  });
+  await redis.del(gateKey);
+
+  const dedupeId = `email:${messageId}`;
+  const usage = await reserveWorkspaceDMSend(automation.workspaceId);
+  if (!usage.allowed) {
+    await prisma.dmLog.upsert({
+      where: {
+        automationId_commentId: {
+          automationId: automation.id,
+          commentId: dedupeId,
+        },
+      },
+      create: {
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        commenterId: senderId,
+        commenterName,
+        commentText: email,
+        commentId: dedupeId,
+        status: "SKIPPED_PLAN_LIMIT",
+        errorMessage: `Monthly DM limit reached (${usage.limit})`,
+      },
+      update: { status: "SKIPPED_PLAN_LIMIT" },
+    });
+    return true;
+  }
+
+  try {
+    await sendRevealDirectMessage({
+      accessToken,
+      automation,
+      userId: senderId,
+      commenterName,
+      context: "email capture",
+    });
+
+    if (automation.followUpEnabled && automation.followUpMessage?.trim()) {
+      await getDMQueue().add(
+        FOLLOWUP_JOB_NAME,
+        {
+          instagramAccountId: automation.instagramAccount.instagramId,
+          accountConnectionId: automation.instagramAccountId,
+          userId: senderId,
+          automationId: automation.id,
+          commenterName,
+        },
+        {
+          delay: Math.max(0, automation.followUpDelayMinutes ?? 0) * 60_000,
+          jobId: `followup_${automation.id}_${senderId}`,
+        }
+      );
+    }
+
+    await prisma.dmLog.upsert({
+      where: {
+        automationId_commentId: {
+          automationId: automation.id,
+          commentId: dedupeId,
+        },
+      },
+      create: {
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        commenterId: senderId,
+        commenterName,
+        commentText: email,
+        commentId: dedupeId,
+        status: "SENT",
+        dmSentAt: new Date(),
+      },
+      update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+    });
+  } catch (error) {
+    await releaseWorkspaceDMReservation(
+      automation.workspaceId,
+      usage.periodStart
+    );
+    await prisma.dmLog.upsert({
+      where: {
+        automationId_commentId: {
+          automationId: automation.id,
+          commentId: dedupeId,
+        },
+      },
+      create: {
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        commenterId: senderId,
+        commenterName,
+        commentText: email,
+        commentId: dedupeId,
+        status: "FAILED",
+        attempts: job.attemptsMade + 1,
+        errorMessage: formatError(error),
+        dmDeliveryUnconfirmed: isDeliveryUnconfirmed(error),
+      },
+      update: {
+        status: "FAILED",
+        attempts: job.attemptsMade + 1,
+        errorMessage: formatError(error),
+        dmDeliveryUnconfirmed: isDeliveryUnconfirmed(error),
+      },
+    });
+    throw error;
+  }
+
+  return true;
+}
+
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
+  if (await handleEmailGateReply(job)) return;
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
 
   const automations = await prisma.automation.findMany({
@@ -1630,6 +1891,26 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
           text: promptText,
           buttonTitle: automation.followPromptButtonLabel || "I'm following ✅",
           payload: `followcheck:${automation.id}`,
+        });
+      } else if (automation.requireEmail) {
+        await getRedisConnection().set(
+          emailGateKey(automation.instagramAccount.instagramId, senderId),
+          JSON.stringify({
+            automationId: automation.id,
+            accountConnectionId: automation.instagramAccountId,
+            attempts: 0,
+          }),
+          "EX",
+          EMAIL_GATE_TTL_SEC
+        );
+        await sendDirectMessage({
+          context: accessToken,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId: senderId,
+          message: renderMessageWithoutLink({
+            message: automation.emailPromptMessage || DEFAULT_EMAIL_PROMPT,
+            commenterName,
+          }),
         });
       } else {
         await sendRevealDirectMessage({

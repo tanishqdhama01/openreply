@@ -86,6 +86,7 @@ model Workspace {
   webhookEvents     WebhookEvent[]
   operationalEvents OperationalEvent[]
   serviceKeys       ServiceKey[]
+  capturedEmails    CapturedEmail[]
 
   @@index([ownerId])
 }
@@ -213,6 +214,8 @@ model Automation {
   requireFollow           Boolean @default(false)
   followPromptMessage     String?
   followPromptButtonLabel String?
+  requireEmail            Boolean @default(false)
+  emailPromptMessage      String?
   followUpEnabled Boolean @default(false)
   followUpMessage String?
   // Minutes to wait after the link is delivered before sending the follow-up.
@@ -444,4 +447,21 @@ model ZernioConnection {
 model PostbackDelivery {
   id String @id
   createdAt DateTime @default(now())
+}
+
+model CapturedEmail {
+  id                 String   @id @default(cuid())
+  workspaceId        String
+  automationId       String?
+  instagramAccountId String
+  senderId           String
+  senderName         String?
+  email              String
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, email])
+  @@index([workspaceId, createdAt])
 }
