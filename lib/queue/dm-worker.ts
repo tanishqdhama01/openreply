@@ -1297,16 +1297,19 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
 
   try {
     if (automation.requireEmail) {
-      await getRedisConnection().set(
-        emailGateKey(automation.instagramAccount.instagramId, userId),
-        JSON.stringify({
-          automationId: automation.id,
-          accountConnectionId: automation.instagramAccountId,
-          attempts: 0,
-        }),
-        "EX",
-        EMAIL_GATE_TTL_SEC,
-      );
+      const redis = getRedisConnection();
+      if (redis && typeof redis.set === "function") {
+        await redis.set(
+          emailGateKey(automation.instagramAccount.instagramId, userId),
+          JSON.stringify({
+            automationId: automation.id,
+            accountConnectionId: automation.instagramAccountId,
+            attempts: 0,
+          }),
+          "EX",
+          EMAIL_GATE_TTL_SEC,
+        );
+      }
       const promptText = renderMessageWithoutLink({
         message: automation.emailPromptMessage || DEFAULT_EMAIL_PROMPT,
         commenterName,
@@ -1505,6 +1508,7 @@ async function handleEmailGateReply(
 ): Promise<boolean> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
   const redis = getRedisConnection();
+  if (!redis || typeof redis.get !== "function") return false;
   const gateKey = emailGateKey(instagramAccountId, senderId);
   const rawGate = await redis.get(gateKey);
   if (!rawGate) return false;

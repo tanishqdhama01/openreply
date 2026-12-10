@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/client";
 import {
   parseCommentEvents,
@@ -21,6 +21,18 @@ export async function GET(request: NextRequest) {
     { success: false, error: "Verification failed" },
     { status: 403 }
   );
+}
+
+function pingRenderWorker() {
+  const url = process.env.RENDER_WORKER_URL?.trim();
+  if (!url) return;
+  const wake = () =>
+    fetch(url, { method: "GET", signal: AbortSignal.timeout(4000) }).catch(() => {});
+  try {
+    after(wake);
+  } catch {
+    void wake();
+  }
 }
 
 export async function POST(request: NextRequest) {
@@ -63,6 +75,7 @@ export async function POST(request: NextRequest) {
 
   try {
     await processInstagramWebhook({ payload: payload as Parameters<typeof parseCommentEvents>[0], provider: 'META' });
+    pingRenderWorker();
     return NextResponse.json({ success: true });
   } catch {
     return NextResponse.json({ success: false, error: 'Webhook processing failed' }, { status: 500 });

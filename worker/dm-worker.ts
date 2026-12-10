@@ -58,3 +58,13 @@ async function shutdown(signal: string) {
 
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+process.on("unhandledRejection", (reason) => {
+  const message = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  console.error("[DM Worker] Unhandled rejection:", message);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("[DM Worker] Uncaught exception:", error.stack || error.message);
+  process.exit(1);
+});
